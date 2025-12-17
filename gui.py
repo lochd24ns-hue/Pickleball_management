@@ -9,324 +9,11 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import pandas as pd
-import pymysql
 import numpy as np
 
 
-# ==================== DATABASE - ĐÃ FIX ====================
-class DatabaseManager:
-    def __init__(self):
-        try:
-            self.connection = pymysql.connect(
-                host="localhost",
-                user="root",
-                password="",
-                database="pickleball_db",
-                cursorclass=pymysql.cursors.DictCursor
-            )
-            self.create_tables_if_not_exist()
-            print("✅ Kết nối database thành công")
-        except Exception as e:
-            print(f"❌ Lỗi database: {e}")
-            raise
-    
-    def create_tables_if_not_exist(self):
-        """Tạo bảng nếu chưa tồn tại"""
-        with self.connection.cursor() as cursor:
-            # Bảng courts
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS courts (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    name VARCHAR(100) NOT NULL,
-                    type VARCHAR(50) DEFAULT 'Tiêu chuẩn',
-                    status VARCHAR(20) DEFAULT 'available',
-                    price_per_hour DECIMAL(10,2) DEFAULT 100000.00
-                )
-            """)
-            
-            # Bảng bookings - THÊM CẬP NHẬT
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS bookings (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    court_id INT,
-                    customer_name VARCHAR(100) NOT NULL,
-                    phone VARCHAR(20),
-                    booking_date DATE,
-                    start_time TIME,
-                    end_time TIME,
-                    total_price DECIMAL(10,2),
-                    status VARCHAR(20) DEFAULT 'confirmed',
-                    booking_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (court_id) REFERENCES courts(id)
-                )
-            """)
-            
-            # Bảng members - THÊM HOÀN CHỈNH
-            # Bảng members - FIXED với UNIQUE constraints
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS members (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    name VARCHAR(100) NOT NULL,
-                    phone VARCHAR(20) UNIQUE NOT NULL,
-                    email VARCHAR(100) UNIQUE,
-                    membership_type VARCHAR(50) DEFAULT 'Thường',
-                    join_date DATE,
-                    expiry_date DATE,
-                    discount_percent DECIMAL(5,2) DEFAULT 0
-                )
-            """)
-            
-            self.connection.commit()
-    
-    # ================ COURTS ================
-    def get_all_courts(self):
-        """Lấy tất cả sân"""
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("SELECT * FROM courts ORDER BY id")
-                return cursor.fetchall()
-        except Exception as e:
-            print(f"Lỗi get_all_courts: {e}")
-            return []
-    
-    def get_available_courts(self, date_str=None):
-        """Lấy sân trống - CHỈ lấy sân có status = 'available'"""
-        try:
-            # Chỉ lấy sân có status = 'available'
-            query = """
-                SELECT c.* FROM courts c 
-                WHERE c.status = 'available'
-            """
-            params = []
-            
-            if date_str:
-                query += """
-                    AND c.id NOT IN (
-                        SELECT b.court_id FROM bookings b 
-                        WHERE b.booking_date = %s AND b.status = 'confirmed'
-                    )
-                """
-                params.append(date_str)
-            
-            query += " ORDER BY c.id"
-            
-            with self.connection.cursor() as cursor:
-                cursor.execute(query, params)
-                return cursor.fetchall()
-        except Exception as e:
-            print(f"Lỗi get_available_courts: {e}")
-            return []
-    
-    def add_court(self, name, court_type, price):
-        """Thêm sân mới"""
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    "INSERT INTO courts (name, type, price_per_hour, status) VALUES (%s, %s, %s, 'available')",
-                    (name, court_type, float(price))
-                )
-                self.connection.commit()
-                return True
-        except Exception as e:
-            print(f"Lỗi add_court: {e}")
-            return False
-    
-    def update_court_status(self, court_id, new_status):
-        """Cập nhật trạng thái sân"""
-        try:
-            allowed_statuses = ['available', 'booked', 'maintenance', 'closed']
-            if new_status not in allowed_statuses:
-                raise ValueError(f"Trạng thái không hợp lệ. Chọn: {allowed_statuses}")
-            
-            with self.connection.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE courts SET status = %s WHERE id = %s",
-                    (new_status, court_id)
-                )
-                self.connection.commit()
-                return True
-        except Exception as e:
-            print(f"Lỗi update_court_status: {e}")
-            return False
-    
-    def get_court_status_options(self):
-        """Lấy danh sách trạng thái hợp lệ"""
-        return ['available', 'booked', 'maintenance', 'closed']
-    
-    # ================ BOOKINGS ================
-    def book_court(self, court_id, customer_name, phone, date_str, start_time, end_time):
-        """Đặt sân"""
-        try:
-            with self.connection.cursor() as cursor:
-                # Lấy giá sân
-                cursor.execute("SELECT price_per_hour FROM courts WHERE id = %s", (court_id,))
-                result = cursor.fetchone()
-                if not result:
-                    return False
-                
-                price_per_hour = float(result['price_per_hour'])
-                
-                # Tính giờ
-                start = datetime.strptime(start_time, "%H:%M")
-                end = datetime.strptime(end_time, "%H:%M")
-                hours = (end - start).seconds / 3600
-                total_price = price_per_hour * hours
-                
-                # Thêm booking
-                cursor.execute("""
-                    INSERT INTO bookings (court_id, customer_name, phone, booking_date, 
-                                         start_time, end_time, total_price, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed')
-                """, (court_id, customer_name, phone, date_str, start_time, end_time, total_price))
-                
-                # Cập nhật status sân thành 'booked'
-                cursor.execute("UPDATE courts SET status = 'booked' WHERE id = %s", (court_id,))
-                
-                self.connection.commit()
-                return True
-        except Exception as e:
-            print(f"Lỗi book_court: {e}")
-            return False
-    
-    def get_all_bookings(self):
-        """Lấy tất cả booking - MỚI THÊM"""
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    SELECT b.*, c.name as court_name 
-                    FROM bookings b 
-                    JOIN courts c ON b.court_id = c.id 
-                    ORDER BY b.booking_date DESC, b.start_time DESC
-                """)
-                return cursor.fetchall()
-        except Exception as e:
-            print(f"Lỗi get_all_bookings: {e}")
-            return []
-    
-    def get_today_bookings(self):
-        """Lấy booking hôm nay"""
-        try:
-            today = date.today().strftime("%Y-%m-%d")
-            with self.connection.cursor() as cursor:
-                cursor.execute("""
-                    SELECT b.*, c.name as court_name 
-                    FROM bookings b 
-                    JOIN courts c ON b.court_id = c.id 
-                    WHERE b.booking_date = %s 
-                    ORDER BY b.start_time
-                """, (today,))
-                return cursor.fetchall()
-        except Exception as e:
-            print(f"Lỗi get_today_bookings: {e}")
-            return []
-    
-    # ================ MEMBERS ================
-    def add_member(self, name, phone, email, membership_type):
-        """Thêm hội viên - FIXED với cấu trúc bảng thực tế"""
-        try:
-            # VALIDATION
-            if not name or len(name.strip()) < 2:
-                return False, "Tên hội viên phải có ít nhất 2 ký tự"
-            
-            if not phone or len(phone.strip()) < 10:
-                return False, "Số điện thoại phải có ít nhất 10 số"
-            
-            print(f"DEBUG: Thêm hội viên: {name}, {phone}, {membership_type}")
-            
-            with self.connection.cursor() as cursor:
-                # KIỂM TRA TRÙNG SỐ ĐIỆN THOẠI
-                cursor.execute("SELECT id FROM members WHERE phone = %s", (phone,))
-                existing_phone = cursor.fetchone()
-                
-                if existing_phone:
-                    print(f"DEBUG: Số điện thoại '{phone}' đã tồn tại")
-                    return False, "Số điện thoại đã được đăng ký"
-                
-                # SQL ĐÚNG với cấu trúc bảng THỰC TẾ
-                sql = """
-                    INSERT INTO members (name, phone, email, membership_type, join_date)
-                    VALUES (%s, %s, %s, %s, %s)
-                """
-                
-                # Tính ngày tham gia (hôm nay)
-                join_date = date.today()
-                
-                # Xử lý email rỗng
-                email_value = email.strip() if email and email.strip() else None
-                
-                params = (name.strip(), phone.strip(), email_value, membership_type, join_date)
-                
-                print(f"DEBUG: SQL: {sql}")
-                print(f"DEBUG: Params: {params}")
-                
-                cursor.execute(sql, params)
-                self.connection.commit()
-                
-                print(f"DEBUG: Đã thêm hội viên thành công!")
-                return True, f"Đã thêm hội viên '{name}' thành công!"
-                    
-        except pymysql.IntegrityError as e:
-            error_msg = str(e)
-            print(f"DEBUG: Lỗi Integrity: {error_msg}")
-            if "Duplicate entry" in error_msg:
-                return False, "Số điện thoại hoặc email đã tồn tại"
-            return False, f"Lỗi database: {error_msg}"
-                
-        except Exception as e:
-            error_msg = str(e)
-            print(f"DEBUG: Lỗi: {error_msg}")
-            return False, f"Lỗi hệ thống: {error_msg}"
-    
-    def get_all_members(self):
-        """Lấy tất cả hội viên"""
-        try:
-            with self.connection.cursor() as cursor:
-                cursor.execute("SELECT * FROM members ORDER BY name")
-                return cursor.fetchall()
-        except Exception as e:
-            print(f"Lỗi get_all_members: {e}")
-            return []
-    def get_members(self):
-        """Lấy tất cả hội viên (tương thích với code cũ)"""
-        return self.get_all_members()    
-    # ================ REPORTS ================
-    def get_revenue_summary(self, start_date=None, end_date=None):
-        """Thống kê doanh thu"""
-        try:
-            query = """
-                SELECT booking_date, COUNT(*) as bookings, 
-                       COALESCE(SUM(total_price), 0) as revenue
-                FROM bookings 
-                WHERE status = 'confirmed'
-            """
-            params = []
-            
-            if start_date:
-                query += " AND booking_date >= %s"
-                params.append(start_date)
-            if end_date:
-                query += " AND booking_date <= %s"
-                params.append(end_date)
-            
-            query += " GROUP BY booking_date ORDER BY booking_date"
-            
-            with self.connection.cursor() as cursor:
-                cursor.execute(query, params)
-                results = cursor.fetchall()
-                
-                if results:
-                    return pd.DataFrame(results)
-                else:
-                    return pd.DataFrame(columns=['booking_date', 'bookings', 'revenue'])
-                    
-        except Exception as e:
-            print(f"Lỗi get_revenue_summary: {e}")
-            return pd.DataFrame()
-    
-    def close(self):
-        """Đóng kết nối"""
-        if self.connection:
-            self.connection.close()
+# Use adapter to avoid duplicating DB logic across files
+from db_adapter import DatabaseManager
 
 
 # ==================== GIAO DIỆN CHÍNH - ĐÃ FIX ====================
@@ -842,11 +529,57 @@ class PickleballApp:
         # Layout
         self.member_tree.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y')
+
+        # Action buttons (Refresh, Add, Delete)
+        # Action buttons (Refresh, Add, Delete)
+        action_frame = tk.Frame(right_frame, bg='white')
+        action_frame.pack(pady=10)
+
+        btn_font = ('Arial', 10, 'bold')
+        btn_kwargs = dict(font=btn_font, relief='flat', padx=12, pady=6)
+
+        # Action buttons (Refresh, Add, Delete)
+        action_frame = tk.Frame(right_frame, bg='white')
+        action_frame.pack(pady=10)
+
+        # TẠO BUTTON VỚI KÍCH THƯỚC CÂN ĐỐI
+        btn_font = ('Arial', 9, 'bold')  # Font nhỏ hơn
+        btn_padx = 10  # Padding ngang vừa phải
+        btn_pady = 4   # Padding dọc vừa phải
         
-        # Refresh button
-        tk.Button(right_frame, text="🔄 LÀM MỚI", bg=self.colors['secondary'], fg='white',
-                 command=self.load_members, width=15).pack(pady=10)
+        # Nút LÀM MỚI - cân đối cho chữ ngắn
+        btn1 = tk.Button(action_frame, 
+                        text="🔄 LÀM MỚI", 
+                        bg=self.colors['secondary'], 
+                        fg='white',
+                        font=btn_font,
+                        padx=btn_padx,
+                        pady=btn_pady,
+                        command=self.load_members)
+        btn1.pack(side='left', padx=8)  # Khoảng cách giữa các nút
         
+        # Nút THÊM
+        btn2 = tk.Button(action_frame,
+                        text="➕ THÊM",
+                        bg=self.colors['success'],
+                        fg='white',
+                        font=btn_font,
+                        padx=btn_padx,
+                        pady=btn_pady,
+                        command=self.add_member_from_tab)
+        btn2.pack(side='left', padx=8)
+        
+        # Nút XÓA HỘI VIÊN - điều chỉnh để vừa chữ dài
+        btn3 = tk.Button(action_frame,
+                        text="🗑️ XÓA",
+                        bg=self.colors['danger'],
+                        fg='white',
+                        font=btn_font,
+                        padx=btn_padx,
+                        pady=btn_pady,
+                        command=self.delete_member)
+        btn3.pack(side='left', padx=8)
+
         return tab
     
     def create_tab4(self):
@@ -1284,6 +1017,46 @@ Bạn có chắc chắn muốn đặt sân này?
             self.status_var.set(f"✅ Đã tải {len(members)} hội viên")
         except Exception as e:
             print(f"Lỗi load_members: {e}")
+
+    def add_member_from_tab(self):
+        """Helper to call add_member() from members tab buttons.
+
+        Keeps same behavior as form's add button.
+        """
+        # Delegate to existing add_member which reads the form fields
+        self.add_member()
+
+    def delete_member(self):
+        """Xóa hội viên được chọn trong `self.member_tree`."""
+        selected = self.member_tree.selection()
+        if not selected:
+            messagebox.showwarning("Cảnh báo", "Vui lòng chọn hội viên để xóa!")
+            return
+
+        item = self.member_tree.item(selected[0])
+        values = item.get('values', [])
+        if not values:
+            return
+
+        member_id = values[0]
+        member_name = values[1] if len(values) > 1 else ''
+
+        confirm = messagebox.askyesno("Xác nhận xóa",
+                                      f"Bạn có chắc muốn xóa hội viên:\n\n{member_name} (ID: {member_id})?\n\nThao tác này không thể hoàn tác!")
+        if not confirm:
+            return
+
+        try:
+            with self.db.connection.cursor() as cursor:
+                cursor.execute("DELETE FROM members WHERE id = %s", (member_id,))
+                self.db.connection.commit()
+
+            messagebox.showinfo("Thành công", f"✅ Đã xóa hội viên: {member_name}")
+            self.load_members()
+            self.status_var.set(f"✅ Đã xóa hội viên: {member_name}")
+
+        except Exception as e:
+            messagebox.showerror("Lỗi", f"Không thể xóa hội viên: {str(e)}")
     
     def load_bookings(self):
         """Load danh sách đặt sân"""
@@ -1538,6 +1311,15 @@ Bạn có chắc chắn muốn đặt sân này?
                 self.status_var.set(f"📭 Không có dữ liệu từ {start_date} đến {end_date}")
                 return  # QUAN TRỌNG: Thêm return để không chạy tiếp code bên dưới
             
+            # Normalize DataFrame columns: support both older schema (bookings,revenue)
+            # and current `database.py` schema (total_bookings,daily_revenue).
+            if 'daily_revenue' in df.columns or 'total_bookings' in df.columns:
+                revenue = pd.to_numeric(df.get('daily_revenue', 0), errors='coerce').fillna(0)
+                bookings = pd.to_numeric(df.get('total_bookings', 0), errors='coerce').fillna(0)
+            else:
+                revenue = pd.to_numeric(df.get('revenue', 0), errors='coerce').fillna(0)
+                bookings = pd.to_numeric(df.get('bookings', 0), errors='coerce').fillna(0)
+
             # Tạo figure với layout 2x2
             fig = Figure(figsize=(13, 9), dpi=100)
             fig.patch.set_facecolor('#f8f9fa')
@@ -1546,9 +1328,8 @@ Bạn có chắc chắn muốn đặt sân này?
             ax1 = fig.add_subplot(221)
             
             # FIX LỖI DÒNG 830: Kiểm tra df có dữ liệu không
-            dates = pd.to_datetime(df['booking_date']).dt.strftime('%d/%m') if not df.empty else []
-            revenue = df['revenue'] if not df.empty else []
-            bookings = df['bookings'] if not df.empty else []
+            dates = pd.to_datetime(df['booking_date']).dt.strftime('%d/%m') if not df.empty and 'booking_date' in df.columns else []
+            # `revenue` and `bookings` already normalized above
             
             # Tiếp tục xử lý khi có dữ liệu
             if len(dates) > 0:
@@ -1730,17 +1511,37 @@ Bạn có chắc chắn muốn đặt sân này?
                 f.write("-" * 50 + "\n")
                 f.write("CHI TIẾT THEO NGÀY:\n")
                 f.write("-" * 50 + "\n")
-                
+
+                # Support multiple possible column names from DB layer
                 for _, row in df.iterrows():
-                    f.write(f"• Ngày {row['booking_date']}: {row['bookings']} lượt đặt - {row['revenue']:,.0f} VNĐ\n")
+                    bookings_val = None
+                    revenue_val = None
+                    if 'bookings' in row.index:
+                        bookings_val = row['bookings']
+                    elif 'total_bookings' in row.index:
+                        bookings_val = row['total_bookings']
+                    if 'revenue' in row.index:
+                        revenue_val = row['revenue']
+                    elif 'daily_revenue' in row.index:
+                        revenue_val = row['daily_revenue']
+
+                    bookings_val = int(bookings_val) if bookings_val is not None else 0
+                    revenue_val = float(revenue_val) if revenue_val is not None else 0.0
+
+                    f.write(f"• Ngày {row['booking_date']}: {bookings_val} lượt đặt - {revenue_val:,.0f} VNĐ\n")
                 
                 f.write("\n" + "-" * 50 + "\n")
                 f.write("TỔNG HỢP:\n")
                 f.write("-" * 50 + "\n")
                 f.write(f"• Tổng số ngày: {len(df)}\n")
-                f.write(f"• Tổng lượt đặt: {df['bookings'].sum()}\n")
-                f.write(f"• Tổng doanh thu: {df['revenue'].sum():,.0f} VNĐ\n")
-                f.write(f"• Doanh thu trung bình/ngày: {(df['revenue'].sum()/len(df)) if len(df) > 0 else 0:,.0f} VNĐ\n")
+                # Aggregate using available columns
+                total_bookings = df['bookings'].sum() if 'bookings' in df.columns else (df['total_bookings'].sum() if 'total_bookings' in df.columns else 0)
+                total_revenue = df['revenue'].sum() if 'revenue' in df.columns else (df['daily_revenue'].sum() if 'daily_revenue' in df.columns else 0)
+
+                f.write(f"• Tổng lượt đặt: {total_bookings}\n")
+                f.write(f"• Tổng doanh thu: {total_revenue:,.0f} VNĐ\n")
+                avg_rev = (total_revenue/len(df)) if len(df) > 0 else 0
+                f.write(f"• Doanh thu trung bình/ngày: {avg_rev:,.0f} VNĐ\n")
                 f.write("\n" + "=" * 50)
             
             messagebox.showinfo("Thành công", f"✅ Đã xuất báo cáo thành công!\nFile: {filename}")
