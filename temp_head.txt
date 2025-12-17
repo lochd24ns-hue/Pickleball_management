@@ -1,0 +1,20 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, scrolledtext
+from datetime import datetime, date
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from database import DatabaseManager
+
+
+class PickleballApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Hệ Thống Quản Lý Sân Pickleball")
+        self.root.geometry("1100x750")
+        
+        # Tạo style
+        self.setup_styles()
+        
+        # Kết nối database
+        try:
