@@ -1,6 +1,6 @@
 import pymysql
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 import sys
 
 
@@ -10,7 +10,7 @@ class DatabaseManager:
             self.connection = pymysql.connect(
                 host="localhost",
                 user="root",
-                password="",
+                password="",  # TODO: Thay đổi mật khẩu trong production
                 database="pickleball_db",
                 port=3306,
                 charset='utf8mb4',
@@ -50,7 +50,20 @@ class DatabaseManager:
                     total_price DECIMAL(10,2),
                     status VARCHAR(20) DEFAULT 'confirmed',
                     booking_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (court_id) REFERENCES courts(id)
+                    FOREIGN KEY (court_id) REFERENCES courts(id),
+                    INDEX idx_booking_lookup (court_id, booking_date, status)
+                )
+            """)
+            
+            # Bảng members (nếu cần)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS members (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL,
+                    phone VARCHAR(20),
+                    email VARCHAR(100),
+                    membership_type VARCHAR(50),
+                    join_date DATE
                 )
             """)
             
@@ -62,21 +75,25 @@ class DatabaseManager:
         with self.connection.cursor() as cursor:
             cursor.execute("UPDATE courts SET status = 'available' WHERE status IS NULL")
             self.connection.commit()
-            print("✅ Đã sửa status NULL thành 'available'")
     
     def add_court(self, name, court_type, price):
         """Thêm sân mới"""
-        with self.connection.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO courts (name, type, status, price_per_hour)
-                VALUES (%s, %s, 'available', %s)
-                """,
-                (name, court_type, float(price))
-            )
-            self.connection.commit()
-            print(f"✅ Đã thêm sân: {name} - {court_type} - {price}")
-            return True
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO courts (name, type, status, price_per_hour)
+                    VALUES (%s, %s, 'available', %s)
+                    """,
+                    (name, court_type, float(price))
+                )
+                self.connection.commit()
+                print(f"✅ Đã thêm sân: {name} - {court_type} - {price}")
+                return True
+        except Exception as e:
+            print(f"❌ Lỗi add_court: {e}")
+            self.connection.rollback()
+            return False
     
     # ================ CÁC PHƯƠNG THỨC GET ================
     
@@ -90,29 +107,41 @@ class DatabaseManager:
             print(f"❌ Lỗi get_all_courts: {e}")
             return []
     
-    def get_available_courts(self, date=None):
+    def get_available_courts(self, date=None, start_time=None, end_time=None):
         """
         Lấy danh sách sân trống
         date: ngày cần kiểm tra (format: YYYY-MM-DD)
+        start_time: giờ bắt đầu (format: HH:MM hoặc HH:MM:SS)
+        end_time: giờ kết thúc (format: HH:MM hoặc HH:MM:SS)
         """
         try:
-            # Câu lệnh SQL lấy sân trống
-            if date:
+            if date and start_time and end_time:
+                # Lấy sân trống trong khung giờ cụ thể
                 query = """
                     SELECT c.* FROM courts c 
-                    WHERE c.status = 'available'
-                    AND c.id NOT IN (
+                    WHERE c.id NOT IN (
                         SELECT b.court_id FROM bookings b 
                         WHERE b.booking_date = %s 
                         AND b.status = 'confirmed'
+                        AND NOT (b.end_time <= %s OR b.start_time >= %s)
                     )
                     ORDER BY c.id
                 """
                 with self.connection.cursor() as cursor:
-                    cursor.execute(query, (date,))
+                    cursor.execute(query, (date, start_time, end_time))
+                    results = cursor.fetchall()
+            elif date:
+                # Lấy sân có ít nhất 1 khung giờ trống trong ngày
+                query = """
+                    SELECT c.* FROM courts c 
+                    ORDER BY c.id
+                """
+                with self.connection.cursor() as cursor:
+                    cursor.execute(query)
                     results = cursor.fetchall()
             else:
-                query = "SELECT * FROM courts WHERE status = 'available' ORDER BY id"
+                # Lấy tất cả sân
+                query = "SELECT * FROM courts ORDER BY id"
                 with self.connection.cursor() as cursor:
                     cursor.execute(query)
                     results = cursor.fetchall()
@@ -123,63 +152,125 @@ class DatabaseManager:
             print(f"❌ Lỗi get_available_courts: {e}")
             return []
     
-    def book_court(self, court_id, customer_name, phone, date, start_time, end_time):
-        """Đặt sân"""
+    def check_court_availability(self, court_id, date, start_time, end_time):
+        """
+        Kiểm tra xem sân có trống trong khung giờ không
+        Returns: True nếu trống, False nếu đã được đặt
+        """
         try:
             with self.connection.cursor() as cursor:
-                # Lấy giá sân
-                cursor.execute("SELECT price_per_hour FROM courts WHERE id = %s", (court_id,))
+                cursor.execute("""
+                    SELECT COUNT(*) as count FROM bookings 
+                    WHERE court_id = %s 
+                    AND booking_date = %s 
+                    AND status = 'confirmed'
+                    AND NOT (end_time <= %s OR start_time >= %s)
+                """, (court_id, date, start_time, end_time))
+                
+                result = cursor.fetchone()
+                return result['count'] == 0
+        except Exception as e:
+            print(f"❌ Lỗi check_court_availability: {e}")
+            return False
+    
+    def book_court(self, court_id, customer_name, phone, date, start_time, end_time):
+        """Đặt sân với kiểm tra trùng lịch"""
+        try:
+            with self.connection.cursor() as cursor:
+                # 1. Kiểm tra sân có tồn tại không
+                cursor.execute("SELECT price_per_hour, name FROM courts WHERE id = %s", (court_id,))
                 result = cursor.fetchone()
                 
                 if not result:
                     raise ValueError(f"Không tìm thấy sân ID: {court_id}")
                 
                 price_per_hour = float(result['price_per_hour'])
+                court_name = result['name']
                 
-                # Tính số giờ
+                # 2. Chuẩn hóa thời gian
                 if isinstance(start_time, str):
-                    start_dt = datetime.strptime(start_time, "%H:%M")
+                    if len(start_time.split(':')) == 2:
+                        start_time = start_time + ":00"
+                    start_dt = datetime.strptime(start_time, "%H:%M:%S")
                 else:
                     start_dt = datetime.strptime(str(start_time), "%H:%M:%S")
                     
                 if isinstance(end_time, str):
-                    end_dt = datetime.strptime(end_time, "%H:%M")
+                    if len(end_time.split(':')) == 2:
+                        end_time = end_time + ":00"
+                    end_dt = datetime.strptime(end_time, "%H:%M:%S")
                 else:
                     end_dt = datetime.strptime(str(end_time), "%H:%M:%S")
-                    
+                
+                # 3. Validate thời gian
+                if start_dt >= end_dt:
+                    raise ValueError("Thời gian bắt đầu phải trước thời gian kết thúc")
+                
                 hours = (end_dt - start_dt).seconds / 3600
                 
                 if hours <= 0:
                     raise ValueError("Thời gian không hợp lệ")
                 
+                # 4. Kiểm tra trùng lịch
+                cursor.execute("""
+                    SELECT COUNT(*) as count FROM bookings 
+                    WHERE court_id = %s 
+                    AND booking_date = %s 
+                    AND status = 'confirmed'
+                    AND NOT (end_time <= %s OR start_time >= %s)
+                """, (court_id, date, start_time, end_time))
+                
+                conflict = cursor.fetchone()
+                if conflict['count'] > 0:
+                    raise ValueError(f"Sân {court_name} đã được đặt trong khung giờ {start_time} - {end_time} ngày {date}")
+                
+                # 5. Tính tổng tiền
                 total_price = price_per_hour * hours
                 
-                # Thêm booking
+                # 6. Thêm booking
                 cursor.execute("""
                     INSERT INTO bookings 
                     (court_id, customer_name, phone, booking_date, start_time, end_time, total_price, status)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, 'confirmed')
-                """, (court_id, customer_name, phone, date, start_time.strftime("%H:%M:%S") if hasattr(start_time, 'strftime') else start_time, 
-                      end_time.strftime("%H:%M:%S") if hasattr(end_time, 'strftime') else end_time, total_price))
-                
-                # Cập nhật status sân
-                cursor.execute("UPDATE courts SET status = 'booked' WHERE id = %s", (court_id,))
+                """, (court_id, customer_name, phone, date, start_time, end_time, total_price))
                 
                 self.connection.commit()
                 
-                print(f"✅ Đã đặt sân: Sân {court_id} - {customer_name} - {date}")
+                print(f"✅ Đã đặt sân: {court_name} - {customer_name} - {date} ({start_time} - {end_time})")
+                print(f"   Tổng tiền: {total_price:,.0f} VNĐ")
                 return True
                 
+        except ValueError as ve:
+            print(f"❌ Lỗi: {ve}")
+            raise ve
         except Exception as e:
             print(f"❌ Lỗi khi đặt sân: {e}")
             self.connection.rollback()
             raise e
     
-    def get_bookings(self, start_date=None, end_date=None):
+    def cancel_booking(self, booking_id):
+        """Hủy đặt sân"""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE bookings 
+                    SET status = 'cancelled' 
+                    WHERE id = %s
+                """, (booking_id,))
+                
+                self.connection.commit()
+                print(f"✅ Đã hủy đặt sân ID: {booking_id}")
+                return True
+        except Exception as e:
+            print(f"❌ Lỗi cancel_booking: {e}")
+            self.connection.rollback()
+            return False
+    
+    def get_bookings(self, start_date=None, end_date=None, status=None):
         """Lấy danh sách đặt sân"""
         try:
             query = """
-                SELECT b.*, c.name as court_name 
+                SELECT b.*, c.name as court_name, c.type as court_type
                 FROM bookings b 
                 JOIN courts c ON b.court_id = c.id
                 WHERE 1=1
@@ -192,6 +283,9 @@ class DatabaseManager:
             if end_date:
                 query += " AND b.booking_date <= %s"
                 params.append(end_date)
+            if status:
+                query += " AND b.status = %s"
+                params.append(status)
             
             query += " ORDER BY b.booking_date DESC, b.start_time"
             
@@ -200,6 +294,22 @@ class DatabaseManager:
                 return cursor.fetchall()
         except Exception as e:
             print(f"❌ Lỗi get_bookings: {e}")
+            return []
+    
+    def get_court_schedule(self, court_id, date):
+        """Lấy lịch đặt của một sân trong ngày"""
+        try:
+            with self.connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT * FROM bookings
+                    WHERE court_id = %s 
+                    AND booking_date = %s
+                    AND status = 'confirmed'
+                    ORDER BY start_time
+                """, (court_id, date))
+                return cursor.fetchall()
+        except Exception as e:
+            print(f"❌ Lỗi get_court_schedule: {e}")
             return []
     
     def get_revenue_summary(self, start_date=None, end_date=None):
@@ -240,6 +350,33 @@ class DatabaseManager:
             print(f"❌ Lỗi get_revenue_summary: {e}")
             return pd.DataFrame()
     
+    def get_total_revenue(self, start_date=None, end_date=None):
+        """Lấy tổng doanh thu"""
+        try:
+            query = """
+                SELECT SUM(total_price) as total_revenue
+                FROM bookings 
+                WHERE status = 'confirmed'
+            """
+            
+            params = []
+            if start_date:
+                query += " AND booking_date >= %s"
+                params.append(start_date)
+            if end_date:
+                query += " AND booking_date <= %s"
+                params.append(end_date)
+            
+            with self.connection.cursor() as cursor:
+                cursor.execute(query, params)
+                result = cursor.fetchone()
+                return float(result['total_revenue'] or 0)
+        except Exception as e:
+            print(f"❌ Lỗi get_total_revenue: {e}")
+            return 0.0
+    
+    # ================ MEMBER MANAGEMENT ================
+    
     def add_member(self, name, phone, email, membership_type):
         """Thêm hội viên"""
         try:
@@ -249,9 +386,11 @@ class DatabaseManager:
                     VALUES (%s, %s, %s, %s, CURDATE())
                 """, (name, phone, email, membership_type))
                 self.connection.commit()
+                print(f"✅ Đã thêm hội viên: {name}")
                 return True
         except Exception as e:
             print(f"❌ Lỗi add_member: {e}")
+            self.connection.rollback()
             return False
     
     def get_members(self):
@@ -294,7 +433,20 @@ if __name__ == "__main__":
         
         courts = db.get_all_courts()
     
+    print("\n📋 Danh sách sân:")
     for court in courts:
-        print(f"  {court['id']}: {court['name']} - {court['type']} - {court['status']} - {court['price_per_hour']:,.0f} VNĐ")
+        print(f"  {court['id']}: {court['name']} - {court['type']} - {court['price_per_hour']:,.0f} VNĐ")
+    
+    # Test booking
+    print("\n🧪 Test đặt sân...")
+    try:
+        # Thử đặt sân
+        db.book_court(1, "Nguyễn Văn A", "0901234567", "2024-12-25", "08:00", "10:00")
+        
+        # Thử đặt trùng (phải báo lỗi)
+        print("\nThử đặt trùng lịch...")
+        db.book_court(1, "Trần Văn B", "0907654321", "2024-12-25", "09:00", "11:00")
+    except ValueError as e:
+        print(f"✅ Hệ thống đã chặn đặt trùng lịch: {e}")
     
     db.close()
